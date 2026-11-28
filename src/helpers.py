@@ -3,13 +3,12 @@ import json
 import logging
 import os
 import re
-import shutil
-import sqlite3
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from fastapi import HTTPException
 from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError
+from yt_dlp.dependencies import yt_dlp_ejs
+from yt_dlp.extractor.youtube.jsc._builtin import vendor as ejs_vendor
+from yt_dlp.utils import DownloadError, version_tuple
 
 METADATA_PIPELINE_VERSION = "2026-03-01.3"
 
@@ -73,7 +72,6 @@ def get_ytdl_opts(temp_dir: Path, playlist_folder: bool = True, album_name: str 
 	runtime_config = _current_runtime_config()
 	sleep_interval = runtime_config.get("sleep_interval", 3)
 	max_sleep_interval = runtime_config.get("max_sleep_interval", 6)
-	audio_filter_chain = _build_audio_filter_chain(runtime_config.get("postprocessing_trim_silence_seconds"))
 	use_cookies = runtime_config.get("cookies", False)
 
 	if not isinstance(sleep_interval, (int, float)):
@@ -115,99 +113,21 @@ def get_ytdl_opts(temp_dir: Path, playlist_folder: bool = True, album_name: str 
 			"%(release_year,release_date,upload_date,year)s:%(meta_date)s",
 			"%(genre)s:%(meta_genre)s",
 		],
-		"postprocessors": [
-			{
-				"key": "FFmpegExtractAudio",
-				"preferredcodec": "mp3",
-				"preferredquality": "192",
-			},
-			{
-				"key": "FFmpegMetadata",
-			},
-			{
-				"key": "FFmpegThumbnailsConvertor",
-				"format": "jpg",
-			},
-			{
-				"key": "EmbedThumbnail",
-			},
-		],
-		"postprocessor_args": {
-			"FFmpegExtractAudio": [
-				"-id3v2_version",
-				"3",
-				"-metadata",
-				"comment=youtube_id=%(id)s; playlist_id=%(playlist_id)s",
-			],
-			"FFmpegMetadata": [
-				"-metadata",
-				"artist=%(meta_artist)s",
-				"-metadata",
-				"album_artist=%(meta_album)s",
-				"-metadata",
-				"title=%(meta_title)s",
-				"-metadata",
-				"album=%(meta_album)s",
-				"-metadata",
-				"track=%(meta_track)s",
-				"-metadata",
-				"date=%(meta_date)s",
-				"-metadata",
-				"genre=%(meta_genre)s",
-				"-metadata",
-				"description=",
-				"-metadata",
-				"synopsis=",
-				"-metadata",
-				"purl=",
-			],
-			"FFmpegThumbnailsConvertor": [
-				"-vf",
-				"scale=1000:1000:force_original_aspect_ratio=decrease",
-				"-q:v",
-				"3",
-				"-pix_fmt",
-				"yuvj420p",
-			],
-		},
+		"postprocessors": [{"key": "FFmpegMetadata"}],
 	}
 	js_runtimes = normalize_js_runtimes(runtime_config.get("js_runtimes", None))
 	if js_runtimes is not None:
 		ytdl_opts["js_runtimes"] = js_runtimes
-	if audio_filter_chain:
-		ytdl_opts["postprocessor_args"]["FFmpegExtractAudio"].extend([
-			"-af",
-			audio_filter_chain,
-		])
 
 	logging.getLogger("dev").debug(
-		"YT-DLP metadata pipeline=%s album_name=%r parse_metadata=%s postprocessors=%s ppa_keys=%s optional_filter=%r",
+		"YT-DLP metadata pipeline=%s album_name=%r parse_metadata=%s postprocessors=%s",
 		METADATA_PIPELINE_VERSION,
 		album_name,
 		ytdl_opts.get("parse_metadata"),
 		[postprocessor.get("key") for postprocessor in ytdl_opts.get("postprocessors", [])],
-		sorted((ytdl_opts.get("postprocessor_args") or {}).keys()),
-		audio_filter_chain,
 	)
 
 	return ytdl_opts
-
-
-def move_files_to_root(temp_dir: Path, root_dir: Path):
-	"""Move files from temp_dir to root_dir and clear temp_dir."""
-	for item in temp_dir.iterdir():
-		dest = root_dir / item.name
-		if item.is_dir():
-			shutil.move(str(item), str(dest))
-			# Set permissions for MP3 files in moved directory
-			for mp3_file in dest.rglob("*.mp3"):
-				mp3_file.chmod(0o644)
-		else:
-			shutil.copy2(str(item), str(dest))
-			# Set permissions if it's an MP3 file
-			if dest.suffix.lower() == ".mp3":
-				dest.chmod(0o644)
-	shutil.rmtree(temp_dir)
 
 
 def validate_true_playlist_url(url: str) -> str:
@@ -233,6 +153,47 @@ def validate_true_playlist_url(url: str) -> str:
 		raise ValueError(f"Invalid YouTube playlist URL {url}") from exc
 
 
+class SolverYoutubeDL(YoutubeDL):
+	"""Require Deno and the packaged YouTube challenge solver."""
+
+	def __init__(self, options):
+		configured = _current_runtime_config().get("js_runtimes")
+		runtimes = normalize_js_runtimes(configured)
+		if isinstance(configured, str) and os.path.isabs(configured.strip()):
+			runtimes = {"deno": {"path": configured.strip()}}
+		if runtimes and "deno" not in runtimes:
+			raise RuntimeError("Deno is required. Set js_runtimes to deno or deno:/absolute/path/to/deno.")
+		deno_config = (runtimes or {}).get("deno", {})
+		super().__init__(options | {"js_runtimes": {"deno": deno_config}})
+		try:
+			if not yt_dlp_ejs:
+				raise RuntimeError("Install yt-dlp-ejs to enable the YouTube JavaScript solver")
+			if version_tuple(yt_dlp_ejs.version)[:2] != version_tuple(ejs_vendor.VERSION)[:2]:
+				raise RuntimeError("The installed yt-dlp-ejs version is incompatible with yt-dlp. Install yt-dlp[default].")
+			deno = self._js_runtimes["deno"].info
+			if deno is None:
+				location = deno_config.get("path") or "deno on the service PATH"
+				raise RuntimeError(
+					f"Cannot execute Deno at {location}. Set js_runtimes to "
+					"deno:/absolute/path/to/deno and check executable and parent-directory permissions."
+				)
+			if not deno.supported:
+				raise RuntimeError(f"Deno {deno.version} at {deno.path} is unsupported by the installed yt-dlp.")
+		except Exception:
+			self.close()
+			raise
+
+	def report_warning(self, message, *args, **kwargs):
+		if "solving failed:" in message.lower():
+			raise RuntimeError(f"YouTube JavaScript solver: {message}")
+		super().report_warning(message, *args, **kwargs)
+
+
+def check_youtube_solver():
+	with SolverYoutubeDL({}):
+		pass
+
+
 def check_playlist_accessible(url: str) -> dict:
 	"""
 	Confirms that:
@@ -253,7 +214,7 @@ def check_playlist_accessible(url: str) -> dict:
 	}
 
 	try:
-		with YoutubeDL(opts) as ydl:
+		with SolverYoutubeDL(opts) as ydl:
 			info = ydl.extract_info(url, download=False)
 
 		if not info:

@@ -1,8 +1,13 @@
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.security import APIKeyHeader
 from fastapi.responses import RedirectResponse
 from contextlib import asynccontextmanager
 from pathlib import Path
 import aiosqlite
+import asyncio
+import secrets
+import tempfile
+import time
 import yaml
 import os
 import logging
@@ -15,6 +20,7 @@ import json
 import sys
 from helpers import validate_true_playlist_url, check_playlist_accessible
 from celery_app import enqueue_all
+from sync_database import initialize
 
 homedir = Path(__file__).parent.parent.resolve()
 with open(homedir / "config" / "app_config.json", "r") as f:
@@ -56,60 +62,15 @@ async def lifespan(app: FastAPI):
 		logger.info(".env loaded")
 	# Check storage permissions
 	try:
-		test_dir = DATA_ROOT_PATH / "testing_write_permissions"
-		test_dir.mkdir()
-		shutil.rmtree(test_dir)
+		with tempfile.TemporaryDirectory(prefix=".ytdl-check-", dir=DATA_ROOT_PATH):
+			pass
 		logger.info("Storage path is writable")
 	except Exception as e:
 		logger.error(f"Storage path not writable: {e}")
 
-	# Initialize DB
-	async with aiosqlite.connect(DB_PATH) as db:
-		await db.execute("PRAGMA foreign_keys = ON")
+	await asyncio.to_thread(initialize, DB_PATH)
+	logger.info("Database ready")
 
-		await db.execute("""
-		CREATE TABLE IF NOT EXISTS user (
-			name TEXT PRIMARY KEY,
-			display_name TEXT NOT NULL,
-			admin INTEGER NOT NULL DEFAULT 0,
-			active INTEGER NOT NULL DEFAULT 1
-		)
-		""")
-
-		await db.execute("""
-		CREATE TABLE IF NOT EXISTS playlist (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			playlist_id TEXT NOT NULL,
-			name TEXT,
-			owner TEXT NOT NULL,
-			active INTEGER NOT NULL DEFAULT 1,
-			FOREIGN KEY(owner) REFERENCES user(name) ON DELETE RESTRICT
-		)
-		""")
-
-		await db.execute("""
-		CREATE UNIQUE INDEX IF NOT EXISTS idx_playlist_owner_pid
-		ON playlist(owner, playlist_id)
-		""")
-
-		await db.commit()
-		logger.info("Database ready")
-		
-		cur = await db.execute("SELECT COUNT(*) FROM playlist")
-		user_count = (await cur.fetchone())
-		logger.info(f"Playlist table row count: {user_count[0]}")
-
-		cur = await db.execute("SELECT COUNT(*) FROM user")
-		user_count = (await cur.fetchone())
-		logger.info(f"User table row count: {user_count[0]}")
-
-	# # chmod DB_PATH to 760
-	# try:
-	# 	os.chmod(DB_PATH, 0o760)
-	# 	logger.info("Updated database permissions to 760 at %s", DB_PATH)
-	# except Exception as e:
-	# 	logger.error("Failed to chmod database path %s: %s", DB_PATH, e)
-	
 	# Celery placeholder
 	try:
 		app.state.celery = Celery("ytdl")
@@ -131,6 +92,28 @@ app = FastAPI(
 @app.get("/")
 async def docs():
 	return RedirectResponse(url="/docs", status_code=307)
+
+admin_key = APIKeyHeader(name="X-Passkey", auto_error=False)
+
+
+def valid_passkey(passkey: str | None) -> bool:
+	expected = os.getenv("PASSKEY")
+	return bool(expected and passkey is not None and secrets.compare_digest(
+		passkey.encode(), expected.encode(),
+	))
+
+
+def require_admin(passkey: str | None = Depends(admin_key)):
+	if not valid_passkey(passkey):
+		raise HTTPException(status_code=401, detail="Invalid credentials")
+
+
+@app.get("/api/user/get_all", dependencies=[Depends(require_admin)])
+async def get_all_users(db: aiosqlite.Connection = Depends(get_db)):
+	cur = await db.execute("SELECT name, display_name, admin, active FROM user ORDER BY name")
+	users = [dict(row) for row in await cur.fetchall()]
+	return {"items": users, "total": len(users)}
+
 
 @app.post("/api/user/add")
 async def add_user(
@@ -158,7 +141,7 @@ async def add_user(
 	logger = app.state.logger
  
 	try:
-		if passkey != os.getenv("PASSKEY"):
+		if not valid_passkey(passkey):
 			raise HTTPException(status_code=401, detail="Invalid credentials")
 		# Try insert, reactivate if inactive
 		try:
@@ -206,7 +189,7 @@ async def deactivate_user(
 	'''
 	logger = app.state.logger
 	try:
-		if passkey != os.getenv("PASSKEY"):
+		if not valid_passkey(passkey):
 			raise HTTPException(status_code=401, detail="Invalid credentials")
 		cur = await db.execute(
 			"UPDATE user SET active = 0 WHERE name = ? AND active = 1", (name,)
@@ -215,6 +198,8 @@ async def deactivate_user(
 		if cur.rowcount == 0:
 			raise HTTPException(status_code=404, detail="User not found or already inactive")
 		return {"status": "success", "user": name, "active": False}
+	except HTTPException:
+		raise
 	except Exception:
 		logger.exception("Error deactivating user")
 		raise HTTPException(status_code=500, detail="Failed to deactivate user")
@@ -267,7 +252,7 @@ async def add_playlist(
 			row = await cur.fetchone()
 			if row:
 				await db.execute(
-					"UPDATE playlist SET active = 1, name = ? WHERE id = ?",
+					"UPDATE playlist SET active = 1, name = ?, status = NULL, sync_error = NULL WHERE id = ?",
 					(final_name, row["id"]),
 				)
 				await db.commit()
@@ -313,53 +298,38 @@ async def deactivate_playlist(
 				detail="Playlist not found or already inactive",
 			)
 		return {"status": "success", "playlist_id": playlist_id, "active": False}
+	except HTTPException:
+		raise
 	except Exception:
 		logger.exception("Error deactivating playlist")
 		raise HTTPException(status_code=500, detail="Failed to deactivate playlist")
 
 @app.get("/api/playlist/get_all")
 async def get_all_playlists(
-	owner: str,
+	owner: str | None = None,
 	include_all: bool = False,
+	passkey: str | None = Depends(admin_key),
 	db: aiosqlite.Connection = Depends(get_db),
 ):
-	"""
-	Return playlists visible to the requesting owner.
-
-	Admins may request all playlists with include_all; non-admins only see
-	active playlists they own. The response includes item count and metadata.
-	"""
-	logger = app.state.logger
-	try:
-		cur = await db.execute(
-			"SELECT admin FROM user WHERE name = ? AND active = 1", (owner,)
-		)
-		row = await cur.fetchone()
-		if not row:
+	"""List one active owner's playlists or all playlists with the admin key."""
+	columns = "p.id, p.playlist_id, p.name, p.owner, u.display_name AS owner_display_name, p.active, p.status"
+	playlists_from = " FROM playlist p JOIN user u ON p.owner = u.name"
+	if include_all:
+		require_admin(passkey)
+		cur = await db.execute(f"SELECT {columns}, p.sync_error {playlists_from} ORDER BY p.owner, p.id")
+	else:
+		if owner is None:
+			raise HTTPException(status_code=422, detail="Owner is required")
+		cur = await db.execute("SELECT 1 FROM user WHERE name = ? AND active = 1", (owner,))
+		if not await cur.fetchone():
 			raise HTTPException(status_code=404, detail="Owner not found or inactive")
-		is_admin = bool(row["admin"])
+		cur = await db.execute(
+			f"SELECT {columns} {playlists_from} WHERE p.owner = ? AND p.active = 1 ORDER BY p.id",
+			(owner,),
+		)
+	playlists = [dict(row) for row in await cur.fetchall()]
+	return {"items": playlists, "total": len(playlists)}
 
-		if is_admin and include_all:
-			cur = await db.execute("""
-				SELECT p.id, p.playlist_id, p.name, p.owner, u.display_name AS owner_display_name, p.active
-				FROM playlist p
-				JOIN user u ON p.owner = u.name
-			""")
-		else:
-			cur = await db.execute("""
-				SELECT p.id, p.playlist_id, p.name, p.owner, u.display_name AS owner_display_name
-				FROM playlist p
-				JOIN user u ON p.owner = u.name
-				WHERE p.owner = ? AND p.active = 1
-			""", (owner,))
-
-		playlists = [dict(r) for r in await cur.fetchall()]
-		return {"items": playlists, "total": len(playlists)}
-	except HTTPException:
-		raise
-	except Exception:
-		logger.exception("Error getting playlists")
-		raise HTTPException(status_code=500, detail="Failed to get playlists")
 
 @app.get("/api/playlist/check_access")
 async def check_access(url: str):
@@ -479,7 +449,7 @@ async def trigger_enqueue_all():
 	"""
 	logger = app.state.logger
 	try:
-		task = enqueue_all.delay()
+		task = enqueue_all.delay(time.time())
 		logger.info("Queued enqueue-all task %s", task.id)
 		return {
 			"status": "queued",

@@ -1,971 +1,647 @@
-import asyncio
+"""Serialize playlist syncs and store their membership and tags in SQLite."""
+
+import fcntl
 import json
 import logging
 import random
+import re
 import shutil
-import uuid
-from datetime import timedelta
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
-import aiosqlite
 from celery import Celery
-import redis
-from yt_dlp import YoutubeDL
+from celery.worker import state as worker_state
+from yt_dlp.networking.exceptions import HTTPError, TransportError
 
-from helpers import METADATA_PIPELINE_VERSION, get_ytdl_opts, move_files_to_root, normalize_js_runtimes
-from metadata_cleanup import cleanup_folder_metadata
+from helpers import SolverYoutubeDL, _build_audio_filter_chain, get_ytdl_opts
+from metadata_cleanup import _extract_video_id, _write_tags, analyze_replaygain, build_target_tags, ffprobe_tags
+from sync_database import connect, initialize
 
-homedir = Path(__file__).parent.parent.resolve()
-with open(homedir / "config" / "app_config.json", "r") as f:
-	config = json.load(f)
+homedir = Path(__file__).resolve().parent.parent
+config = json.loads((homedir / "config/app_config.json").read_text())
+settings = config[config["current"]]
+DATA_ROOT_PATH = homedir / settings["root_dir"]
+TEMP_BASE_PATH = homedir / settings["temp_dir"]
+DB_PATH = homedir / settings["database_path"]
+logger = logging.getLogger(settings.get("logging_pattern", "dev"))
 
-redis_base_url = config[config["current"]]["redis_url"].rstrip("/")
-
-celery = Celery(
-    "ytdl_worker",
-	broker=f"{redis_base_url}/0",
-	backend=f"{redis_base_url}/1",
+redis_url = settings["redis_url"].rstrip("/")
+celery = Celery("ytdl_worker", broker=f"{redis_url}/0", backend=f"{redis_url}/1")
+celery.conf.update(
+    worker_pool="solo",
+    worker_concurrency=1,
+    worker_prefetch_multiplier=1,
+    beat_schedule={"schedule-playlist-sync": {
+        "task": "celery_app.schedule_scan", "schedule": 30, "options": {"expires": 30},
+    }},
 )
-redis_client = redis.Redis.from_url(f"{redis_base_url}/0", decode_responses=True)
-
-scan_wait_minutes = int(config[config["current"]].get("scan_wait", 12))
-scan_wait_extra_maximum_minutes = int(config[config["current"]].get("scan_wait_extra_maximum", 0))
-SYNC_BATCH_ACTIVE_KEY = "ytdl:sync_batch:active"
-SYNC_BATCH_REMAINING_KEY_PREFIX = "ytdl:sync_batch:remaining:"
-SYNC_BATCH_TTL_SECONDS = 24 * 60 * 60
-js_runtimes = config[config["current"]].get("js_runtimes")
-js_runtimes = normalize_js_runtimes(js_runtimes)
-
-celery.conf.task_routes = {
-    "tasks.download_playlist": {"queue": "downloads"}
-}
-celery.conf.beat_schedule = {
-	"schedule-scan-with-jitter": {
-		"task": "celery_app.schedule_scan",
-		"schedule": timedelta(minutes=scan_wait_minutes),
-		"options": {"expires": scan_wait_minutes * 60},
-	},
-}
- 
-# Data paths
-DATA_ROOT_PATH = homedir / Path(config[config["current"]]["root_dir"])
-DB_PATH = homedir / Path(config[config["current"]]["database_path"])
-TEMP_BASE_PATH = homedir / Path(config[config["current"]]["temp_dir"])
-logger_name = str(config[config["current"]].get("logger_name", "dev"))
-logger = logging.getLogger(logger_name)
-ARCHIVE_FILE_NAME = "archive.json"
-
-# Scan-Sync process, compressed into a single job because well having them separated doesn't help in this case.
-# For celery schedule, create an enqueue_all task that fetches all playlists from database then queues the syncing of all playlists.
-# Scan:
-# - Fetch remote playlist information
-# - Check if local copy exist
-# 	- If yes, continue
-# 	- If not, create folder and archive.json. Set permissions to 2770
-# - Scan local copy to make sure all files are accounted for in archive.json
-# 	- If file missing: throw warning, remove from archive.json
-# 	- If extra file found: throw warning, remove from main copy
-# - Process remote playlist information to a list of target = (title, url). Maintain order.
-# - Compare with local copy in archive.json
-# - Get diff to find remove and download ids
-# - If none, exit
-# Sync: 
-# - Scan main copy
-# - Remove all titles with id in remove list
-# - Create a directory in temp with format <user>_<playlist_id>
-# - Download all download ids to it with ytdlp
-# 	- If download fails, skip and remove from target list
-# - Update metadata of ids, all except track index
-# - Copy back to main copy. Don't need to finish all playlists, just do it once one playlist is ready for copy.
-# - Update archive.json to be the latest version
-# - Update main copy playlist item's track index with the correct order as they appear in target.json
-# - Remove folder in temp
-
-# Update: Set all year to 2025 so music players don't complain they're not from the same year and put in different folders.
-
-def load_archive_map(playlist_folder: Path) -> dict[str, str]:
-	"""
-	Load archive mappings from a playlist folder.
-
-	Input:
-		playlist_folder: Folder containing archive.json.
-	Purpose:
-		Read archive.json and return filename -> video_id mappings.
-	Output:
-		A sanitized mapping of filename to video ID.
-	"""
-	archive_path = playlist_folder / ARCHIVE_FILE_NAME
-	if not archive_path.exists():
-		logger.debug("No archive map at %s", archive_path)
-		return {}
-
-	try:
-		raw = json.loads(archive_path.read_text())
-	except Exception:
-		logger.exception("Failed reading archive map %s", archive_path)
-		return {}
-
-	if not isinstance(raw, dict):
-		logger.warning("Invalid archive map at %s: expected object", archive_path)
-		return {}
-
-	archive_map: dict[str, str] = {}
-	for filename, video_id in raw.items():
-		if isinstance(filename, str) and isinstance(video_id, str) and filename and video_id:
-			archive_map[filename] = video_id
-		else:
-			logger.debug("Skipping invalid archive entry filename=%r video_id=%r", filename, video_id)
-
-	logger.debug("Loaded archive map entries=%d from %s", len(archive_map), archive_path)
-	return archive_map
-
-
-def save_archive_map(playlist_folder: Path, archive_map: dict[str, str]) -> None:
-	"""
-	Persist archive mappings atomically.
-
-	Input:
-		playlist_folder: Folder containing archive.json.
-		archive_map: filename -> video_id mapping to persist.
-	Purpose:
-		Write archive.json via a temp file to avoid partial writes.
-	Output:
-		None.
-	"""
-	archive_path = playlist_folder / ARCHIVE_FILE_NAME
-	temp_path = playlist_folder / ".archive.json.tmp"
-	temp_path.write_text(json.dumps(archive_map, ensure_ascii=False, indent=2) + "\n")
-	temp_path.replace(archive_path)
-	logger.debug("Saved archive map entries=%d to %s", len(archive_map), archive_path)
-
-
-def _classify_remote_fetch_failure(error: Exception) -> str:
-	"""Classify yt-dlp extraction failures into retry/safety categories."""
-	message = str(error).lower()
-	network_hints = (
-		"timed out",
-		"timeout",
-		"unreachable",
-		"connection",
-		"network",
-		"reset by peer",
-		"503",
-		"502",
-	)
-	if any(hint in message for hint in network_hints):
-		return "disconnected"
-	return "unavailable"
-
-
-def _sync_batch_remaining_key(batch_id: str) -> str:
-	return f"{SYNC_BATCH_REMAINING_KEY_PREFIX}{batch_id}"
-
-
-def _current_sync_batch_id() -> str | None:
-	try:
-		batch_id = redis_client.get(SYNC_BATCH_ACTIVE_KEY)
-		return str(batch_id) if batch_id else None
-	except redis.RedisError:
-		logger.exception("Failed to read sync batch lock")
-		return None
-
-
-def _start_sync_batch(batch_id: str) -> bool:
-	"""Mark a sync batch as active before queueing per-playlist sync tasks."""
-	try:
-		return bool(redis_client.set(SYNC_BATCH_ACTIVE_KEY, batch_id, nx=True, ex=SYNC_BATCH_TTL_SECONDS))
-	except redis.RedisError:
-		logger.exception("Failed to start sync batch batch_id=%s", batch_id)
-		return False
-
-
-def _finish_sync_batch(batch_id: str, task_id: str | None) -> None:
-	"""Remove a completed sync task from the current batch and clear the lock when done."""
-	if not task_id:
-		return
-	remaining_key = _sync_batch_remaining_key(batch_id)
-	try:
-		if redis_client.srem(remaining_key, task_id):
-			if redis_client.scard(remaining_key) <= 0:
-				redis_client.delete(remaining_key)
-				current_batch_id = redis_client.get(SYNC_BATCH_ACTIVE_KEY)
-				if current_batch_id == batch_id:
-					redis_client.delete(SYNC_BATCH_ACTIVE_KEY)
-	except redis.RedisError:
-			logger.exception("Failed to finish sync batch batch_id=%s task_id=%s", batch_id, task_id)
-
-
-def extract_remote_playlist_targets(playlist_url: str) -> dict:
-	"""
-	Fetch ordered remote playlist targets with trust status.
-
-	Input:
-		playlist_url: Source playlist URL.
-	Purpose:
-		Fetch playlist entries, keep remote order, and report trust status.
-	Output:
-		Dictionary: {status, targets, reason}.
-	"""
-	opts = {
-		"quiet": True,
-		"verbose": False,
-		"skip_download": True,
-		"extract_flat": "in_playlist",
-		"ignoreerrors": False,
-		"forceipv4": True,
-
-		# Setting playlist end at 1000 overrides the default of 100. 
-		# If you have a playlist that grows beyond 10000 you have other problems.
-		#"playliststart": 1,
-		#"playlistend": 10000,
-
-		"playlist_items": "1:10000",
-		"lazy_playlist": False,
-		"extractor_retries": 2,
-		"socket_timeout": 60
-	}
-	if js_runtimes:
-		opts["js_runtimes"] = js_runtimes
-	try:
-		# Process remote playlist information to a list of target = (title, url). Maintain order.
-		with YoutubeDL(opts) as ydl:
-			info = ydl.extract_info(playlist_url, download=False)
-	except Exception as e:
-		status = _classify_remote_fetch_failure(e)
-		logger.warning(
-			"Remote playlist fetch failed for %s status=%s reason=%s",
-			playlist_url,
-			status,
-			e,
-		)
-		return {
-			"status": status,
-			"targets": [],
-			"reason": str(e),
-		}
-
-	if info is None:
-		logger.warning("Remote playlist fetch returned no info for %s", playlist_url)
-		return {
-			"status": "unavailable",
-			"targets": [],
-			"reason": "extract_info returned no info",
-		}
-
-	entries = info.get("entries")
-	if entries is None:
-		logger.warning("Remote playlist info missing entries for %s", playlist_url)
-		return {
-			"status": "unavailable",
-			"targets": [],
-			"reason": "playlist entries missing",
-		}
-
-	targets: list[dict[str, str]] = []
-	for entry in entries:
-		if not entry:
-			continue
-		video_id = entry.get("id")
-		if not isinstance(video_id, str) or not video_id:
-			continue
-		title = str(entry.get("title") or video_id)
-		targets.append({
-			"id": video_id,
-			"title": title,
-			"url": f"https://www.youtube.com/watch?v={video_id}",
-		})
-
-	logger.debug("Remote playlist targets fetched=%d from %s", len(targets), playlist_url)
-
-	return {
-		"status": "ok",
-		"targets": targets,
-		"reason": None,
-	}
-
-
-def _ensure_playlist_copy(playlist_folder: Path) -> None:
-	"""Ensure playlist folder and archive.json exist with expected permissions."""
-	playlist_folder.mkdir(parents=True, exist_ok=True)
-	try:
-		playlist_folder.chmod(0o2770)
-	except Exception:
-		logger.warning("Failed setting permissions on playlist folder %s", playlist_folder, exc_info=True)
-
-	archive_path = playlist_folder / ARCHIVE_FILE_NAME
-	if not archive_path.exists():
-		save_archive_map(playlist_folder, {})
-		try:
-			archive_path.chmod(0o660)
-		except Exception:
-			logger.warning("Failed setting permissions on archive map %s", archive_path, exc_info=True)
-
-
-def _reconcile_local_archive(playlist_folder: Path, archive_map: dict[str, str]) -> tuple[dict[str, str], int, int]:
-	"""Reconcile archive entries and local media files for a playlist folder."""
-	updated_archive = dict(archive_map)
-	removed_archive_entries = 0
-	removed_extra_files = 0
-
-	for filename in list(updated_archive.keys()):
-		file_path = playlist_folder / filename
-		if file_path.exists():
-			continue
-		logger.warning("Archive entry points to missing file, removing from archive.json: %s", file_path)
-		del updated_archive[filename]
-		removed_archive_entries += 1
-
-	mapped_files = set(updated_archive.keys())
-	for media_file in sorted(path for path in playlist_folder.glob("*.mp3") if path.is_file()):
-		if media_file.name in mapped_files:
-			continue
-		logger.warning("Unmapped local file found, deleting from main copy: %s", media_file)
-		try:
-			media_file.unlink()
-			removed_extra_files += 1
-		except Exception:
-			logger.warning("Failed deleting extra local file %s", media_file, exc_info=True)
-
-	return updated_archive, removed_archive_entries, removed_extra_files
-
-def remove_ids_from_archive_and_disk(
-	playlist_folder: Path,
-	archive_map: dict[str, str],
-	removed_ids: set[str],
-) -> tuple[dict[str, str], int, int]:
-	"""
-	Remove tracks from disk and archive map by video IDs.
-
-	Input:
-		playlist_folder: Playlist directory.
-		archive_map: Current filename -> video_id mappings.
-		removed_ids: Video IDs to remove.
-	Purpose:
-		Delete mapped media files and delete corresponding archive entries.
-	Output:
-		(updated_archive, removed_entries_count, removed_files_count)
-	"""
-	updated_archive = dict(archive_map)
-	removed_entries = 0
-	removed_files = 0
-
-	if not removed_ids:
-		return updated_archive, removed_entries, removed_files
-
-	for filename, video_id in list(archive_map.items()):
-		if video_id not in removed_ids:
-			continue
-
-		file_path = playlist_folder / filename
-		if file_path.exists():
-			try:
-				file_path.unlink()
-				removed_files += 1
-				logger.debug("Deleted media file %s for id %s", file_path, video_id)
-			except Exception:
-				logger.warning("Failed deleting media file %s", file_path, exc_info=True)
-		else:
-			logger.debug("Mapped file already missing for id %s: %s", video_id, file_path)
-
-		del updated_archive[filename]
-		removed_entries += 1
-
-	known_removed_ids = {video_id for video_id in archive_map.values() if video_id in removed_ids}
-	if len(known_removed_ids) < len(removed_ids):
-		logger.debug(
-			"Requested removed ids not present in archive for %s: requested=%d matched=%d",
-			playlist_folder,
-			len(removed_ids),
-			len(known_removed_ids),
-		)
-
-	return updated_archive, removed_entries, removed_files
-
-
-def download_missing_videos(
-	temp_dir: Path,
-	missing_targets: list[dict[str, str]],
-	album_name: str | None = None,
-	suppress_logs: bool = True
-) -> set[str]:
-	"""
-	Download missing tracks to a temporary playlist directory.
-
-	Input:
-		temp_dir: Staging directory for downloads.
-		missing_targets: Ordered list of target entries ({id,title,url}) to download.
-		album_name: Optional album override passed to yt-dlp options.
-	Purpose:
-		Download only missing remote tracks and track successful IDs.
-	Output:
-		Set of successfully downloaded video IDs.
-	"""
-	if not missing_targets:
-		return set()
-
-	logger.debug("Downloading missing videos count=%d in %s", len(missing_targets), temp_dir)
-	logger.info("Using metadata pipeline version=%s for %s", METADATA_PIPELINE_VERSION, temp_dir)
-	options = get_ytdl_opts(temp_dir, playlist_folder=False, album_name=album_name, suppress_logs=suppress_logs)
-	successful_ids: set[str] = set()
-	with YoutubeDL(options) as ydl:
-		for target in missing_targets:
-			video_id = target["id"]
-			video_url = target["url"]
-			try:
-				ydl.extract_info(video_url, download=True)
-				successful_ids.add(video_id)
-				logger.debug("Downloaded missing video id=%s", video_id)
-			except Exception:
-				logger.warning("Failed downloading video id=%s", video_id, exc_info=True)
-
-	return successful_ids
-
-def _pick_media_file(candidates: list[Path]) -> Path | None:
-	"""Pick the best media file candidate for an info file."""
-	if not candidates:
-		return None
-	mp3_candidates = [candidate for candidate in candidates if candidate.suffix.lower() == ".mp3"]
-	if mp3_candidates:
-		return max(mp3_candidates, key=lambda candidate: candidate.stat().st_mtime)
-	return max(candidates, key=lambda candidate: candidate.stat().st_mtime)
-
-def merge_archive_with_info_files(
-	playlist_folder: Path,
-	archive_map: dict[str, str],
-	expected_ids: set[str],
-) -> dict[str, str]:
-	"""
-	Merge downloaded info.json files into archive mappings.
-
-	Input:
-		playlist_folder: Playlist directory.
-		archive_map: Current filename -> video_id mappings.
-		expected_ids: Downloaded IDs expected to have info files.
-	Purpose:
-		Map downloaded files to IDs using info sidecar files.
-	Output:
-		Updated archive map with added mappings for matched media files.
-	"""
-	updated_archive = dict(archive_map)
-	matched_ids: set[str] = set()
-
-	for info_path in playlist_folder.glob("*.info.json"):
-		try:
-			info = json.loads(info_path.read_text())
-		except Exception:
-			logger.warning("Failed parsing info file %s", info_path, exc_info=True)
-			continue
-
-		if info.get("_type") not in (None, "video"):
-			logger.debug("Skipping non-video info file %s _type=%s", info_path, info.get("_type"))
-			continue
-
-		video_id = info.get("id")
-		if not isinstance(video_id, str) or not video_id:
-			logger.debug("Skipping info file with invalid id: %s", info_path)
-			continue
-		if expected_ids and video_id not in expected_ids:
-			continue
-
-		stem = info_path.stem.replace(".info", "")
-		prefix = f"{stem}."
-		candidates = [
-			path for path in playlist_folder.iterdir()
-			if path.is_file()
-			and path != info_path
-			and path.name.startswith(prefix)
-			and path.suffix.lower() not in {".json", ".part", ".ytdl"}
-		]
-		selected_media = _pick_media_file(candidates)
-		if not selected_media:
-			logger.debug("No media file match for info file %s", info_path)
-			continue
-
-		updated_archive[selected_media.name] = video_id
-		matched_ids.add(video_id)
-
-	if expected_ids:
-		unmatched = expected_ids - matched_ids
-		if unmatched:
-			logger.debug("No info/media mapping found for ids: %s", sorted(unmatched))
-
-	return updated_archive
-
-def prune_info_json_files(playlist_folder: Path) -> int:
-	"""
-	Delete info sidecar files in a playlist directory.
-
-	Input:
-		playlist_folder: Playlist directory.
-	Purpose:
-		Remove *.info.json files after sync finalization.
-	Output:
-		Number of removed sidecar files.
-	"""
-	removed = 0
-	for info_path in playlist_folder.glob("*.info.json"):
-		try:
-			info_path.unlink(missing_ok=True)
-			removed += 1
-		except Exception:
-			logger.warning("Failed deleting info file %s", info_path, exc_info=True)
-
-	logger.debug("Pruned info files count=%d in %s", removed, playlist_folder)
-	return removed
-
-
-def _finalize_playlist_sync(
-	owner: str,
-	playlist: str,
-	removed_ids: set[str],
-	remote_target_ids: list[str],
-	local_ids_before: set[str],
-	playlist_temp_dir: Path,
-	successful_download_ids: set[str],
-	reconciliation_archive_removed: int,
-	reconciliation_files_removed: int,
-) -> dict:
-	"""Finalize one playlist sync by applying staged files and writing final archive state."""
-	playlist_folder = DATA_ROOT_PATH / owner / playlist
-	_ensure_playlist_copy(playlist_folder)
-
-	#Scan main copy.
-	archive_map = load_archive_map(playlist_folder)
-	archive_map, scan_archive_removed, scan_extra_files_removed = _reconcile_local_archive(playlist_folder, archive_map)
-
-	#Remove all titles with id in remove list.
-	archive_map, removed_entries, removed_files = remove_ids_from_archive_and_disk(
-		playlist_folder,
-		archive_map,
-		removed_ids,
-	)
-
-	#Copy back to main copy.
-	if playlist_temp_dir.exists() and any(playlist_temp_dir.iterdir()):
-		move_files_to_root(playlist_temp_dir, playlist_folder)
-	elif playlist_temp_dir.exists():
-		shutil.rmtree(playlist_temp_dir)
-
-	archive_map = merge_archive_with_info_files(playlist_folder, archive_map, successful_download_ids)
-
-	#Update archive.json to be the latest version.
-	ordered_archive: dict[str, str] = {}
-	for target_id in remote_target_ids:
-		for filename, video_id in archive_map.items():
-			if video_id != target_id:
-				continue
-			file_path = playlist_folder / filename
-			if not file_path.exists():
-				continue
-			ordered_archive[filename] = video_id
-			break
-	save_archive_map(playlist_folder, ordered_archive)
-
-	#Update main copy playlist item's metadata with the correct track number as they appear in target.json.
-	cleanup_stats = cleanup_folder_metadata(playlist_folder, recursive=False, logger=logger)
-
-	#Remove folder in temp.
-	pruned_info_files = prune_info_json_files(playlist_folder)
-
-	logger.info(
-		"Sync complete for %s/%s: remote_targets=%d local_ids_before=%d downloaded=%d cleanup_updated=%d cleanup_failed=%d removed_entries=%d removed_files=%d scan_archive_removed=%d scan_extra_files_removed=%d pre_scan_archive_removed=%d pre_scan_files_removed=%d info_pruned=%d archive_entries=%d",
-		owner,
-		playlist,
-		len(remote_target_ids),
-		len(local_ids_before),
-		len(successful_download_ids),
-		cleanup_stats["updated"],
-		cleanup_stats["failed"],
-		removed_entries,
-		removed_files,
-		scan_archive_removed,
-		scan_extra_files_removed,
-		reconciliation_archive_removed,
-		reconciliation_files_removed,
-		pruned_info_files,
-		len(ordered_archive),
-	)
-
-	asyncio.run(_update_playlist_db(owner, playlist))
-
-	return {
-		"status": "success",
-		"video_count": len(successful_download_ids),
-		"removed_ids": len(removed_ids),
-		"removed_entries": removed_entries,
-		"removed_files": removed_files,
-		"missing_ids": len(successful_download_ids),
-		"cleanup_updated": cleanup_stats["updated"],
-		"cleanup_failed": cleanup_stats["failed"],
-		"archive_entries": len(ordered_archive),
-	}
-
-
-async def _update_playlist_db(owner: str, playlist: str):
-	"""Mark a playlist active after successful sync finalization."""
-	async with aiosqlite.connect(DB_PATH) as db:
-		await db.execute(
-			"UPDATE playlist SET active = 1 WHERE playlist_id = ? AND owner = ?",
-			(playlist, owner),
-		)
-		await db.commit()
-
-
-async def _get_playlist_name(owner: str, playlist: str) -> str | None:
-	"""Fetch playlist name from DB for metadata tagging."""
-	async with aiosqlite.connect(DB_PATH) as db:
-		db.row_factory = aiosqlite.Row
-		cur = await db.execute(
-			"SELECT name FROM playlist WHERE playlist_id = ? AND owner = ? LIMIT 1",
-			(playlist, owner),
-		)
-		row = await cur.fetchone()
-		if row and row["name"]:
-			return str(row["name"])
-		return None
+
+SYNC_INTERVAL = max(1, int(settings.get("scan_wait", 12))) * 60
+SYNC_JITTER = max(0, int(settings.get("scan_wait_extra_maximum", 0))) * 60
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+UNAVAILABLE_VIDEO = (
+    "private video", "video is private", "video unavailable", "video is unavailable",
+    "has been removed", "members-only",
+)
+UNAVAILABLE_PLAYLIST = (
+    "this playlist does not exist", "the playlist does not exist", "playlist not found",
+    "playlist is private", "private playlist", "playlist has been deleted",
+    "channel/playlist does not exist", "the playlist does not exist.",
+)
+
+
+class SyncInterrupted(BaseException):
+    """Unwind staging even if a library catches ordinary download errors."""
+
+
+class DownloaderLog:
+    def __init__(self, quiet):
+        self.quiet = quiet
+
+    def debug(self, message):
+        if self.quiet or message.startswith("[debug]"):
+            logger.debug("%s", message)
+        else:
+            logger.info("%s", message)
+
+    def warning(self, message):
+        logger.warning("%s", message)
+
+    def error(self, message):
+        logger.error("%s", message)
+
+
+@contextmanager
+def shutdown_window():
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: None
+        return
+
+    publishing = False
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM)}
+
+    def timed_out(*_):
+        raise SyncInterrupted("Publishing exceeded the one-minute shutdown window")
+
+    def request_stop(sig, frame):
+        previous = handlers[sig]
+        if callable(previous) and previous is not signal.default_int_handler:
+            previous(sig, frame)
+        if not publishing:
+            raise SyncInterrupted("Shutdown requested before publishing")
+        if not signal.getitimer(signal.ITIMER_REAL)[0]:
+            signal.alarm(60)
+
+    def begin_publishing():
+        nonlocal publishing
+        publishing = True
+
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    try:
+        yield begin_publishing
+    finally:
+        signal.alarm(0)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def downloader(options, stage, cls=SolverYoutubeDL):
+    options = options | {"logger": DownloaderLog(options.get("quiet", False)), "noprogress": True}
+    if settings.get("cookies"):
+        cookie_file = stage / "cookies.txt"
+        shutil.copyfile(homedir / "cookies/cookies.txt", cookie_file)
+        options = options | {"cookiefile": str(cookie_file)}
+    with cls(options) as ydl:
+        yield ydl
+
+
+class PlaylistYoutubeDL(SolverYoutubeDL):
+    def process_ie_result(self, ie_result, download=True, extra_info=None):
+        # yt-dlp can fill playlist_count using the number of extracted entries.
+        count = ie_result.get("playlist_count")
+        result = super().process_ie_result(ie_result, download, extra_info)
+        if ie_result.get("_type") == "playlist" and result is not None:
+            result["_source_count"] = count
+        return result
+
+
+def remote_playlist(playlist_id, stage):
+    options = {
+        "quiet": True, "extract_flat": "in_playlist", "lazy_playlist": False,
+        "skip_download": True, "ignoreerrors": False, "socket_timeout": 45, "extractor_retries": 2,
+    }
+    url = f"https://www.youtube.com/playlist?list={playlist_id}"
+    with downloader(options, stage, PlaylistYoutubeDL) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info and info.get("availability") == "private":
+        raise ValueError("Playlist is private")
+    if not info or info.get("id") != playlist_id or info.get("entries") is None:
+        raise ValueError("Remote playlist listing is missing or does not match the requested playlist")
+    entries = list(info["entries"])
+    positions = info.get("requested_entries")
+    ordered = positions is None or list(positions) == list(range(1, len(entries) + 1))
+    targets = {}
+    for position, entry in enumerate(entries, 1):
+        video = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(video, str) or not VIDEO_ID.fullmatch(video):
+            ordered = False
+            continue
+        targets.setdefault(video, position)
+    count = info.get("_source_count")
+    complete = ordered and type(count) is int and count == len(entries)
+    logger.info(
+        "YouTube playlist %s: entries=%d unique_videos=%d reported_count=%s ordered=%s complete=%s",
+        playlist_id, len(entries), len(targets), count, ordered, complete,
+    )
+    # An unconfirmed listing still permits adding verified IDs.
+    return targets, complete
+
+
+def playlist_folder(row):
+    parts = (row["owner"], row["playlist_id"])
+    if any(part in ("", ".", "..") or Path(part).name != part for part in parts):
+        raise ValueError("Invalid playlist storage path")
+    root = DATA_ROOT_PATH.resolve()
+    folder = root.joinpath(*parts)
+    if folder.resolve() != folder:
+        raise ValueError("Playlist storage path contains a symbolic link")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o2770)
+    return folder
+
+
+def library_files(folder):
+    return {
+        path.name: path for path in folder.iterdir()
+        if path.name != "archive.json" and (path.is_symlink() or path.is_file())
+    }
+
+
+def import_archive(row, folder):
+    if row["content_initialized"]:
+        return
+    archive_path = folder / "archive.json"
+    files = library_files(folder)
+    if not archive_path.exists() and any(path.suffix.lower() == ".mp3" for path in files.values()):
+        raise ValueError("Existing MP3s have no archive.json to migrate")
+    archive = json.loads(archive_path.read_text()) if archive_path.exists() else {}
+    if not isinstance(archive, dict) or any(
+        not isinstance(video, str) or not VIDEO_ID.fullmatch(video)
+        or Path(name).name != name or Path(name).suffix.lower() != ".mp3"
+        for name, video in archive.items()
+    ):
+        raise ValueError("Invalid legacy archive.json")
+    imported = {}
+    for order, (name, video) in enumerate(archive.items(), 1):
+        path = files.get(name)
+        if path is None or path.is_symlink():
+            continue
+        tags = ffprobe_tags(path)
+        if _extract_video_id(tags) in (None, video):
+            # Legacy cleanup could strip the only embedded URL. The validated
+            # archive provides the ID for those files until the next tag write.
+            imported.setdefault(video, (row["id"], video, order, name, json.dumps(tags)))
+    with connect(DB_PATH) as db:
+        db.executemany(
+            """INSERT INTO content (playlist_row, id, play_order, status, filename, tags)
+               VALUES (?, ?, ?, 'OK', ?, ?) ON CONFLICT(playlist_row, id) DO NOTHING""",
+            imported.values(),
+        )
+        db.execute("UPDATE playlist SET content_initialized = 1 WHERE id = ?", (row["id"],))
+    logger.info("Playlist %s migration: imported=%d archive_entries=%d", row["id"], len(imported), len(archive))
+
+
+def reconcile(row, folder):
+    import_archive(row, folder)
+    with connect(DB_PATH) as db:
+        tracks = {
+            track["id"]: dict(track) for track in db.execute(
+                "SELECT * FROM content WHERE playlist_row = ?", (row["id"],),
+            )
+        }
+    files = library_files(folder)
+    kept = set()
+    probed = {}
+    missing = {}
+    for video, track in tracks.items():
+        if track["status"] == "DELETED":
+            continue
+        path = files.get(track["filename"])
+        reason = "recorded filename is missing"
+        if path is not None and not path.is_symlink():
+            actual_tags = ffprobe_tags(path)
+            probed[path.name] = actual_tags
+            embedded_id = _extract_video_id(actual_tags)
+            old_tags = json.loads(track["tags"])
+            if embedded_id == video or (embedded_id is None and actual_tags == old_tags):
+                track["actual_tags"] = actual_tags
+                kept.add(path.name)
+                continue
+            reason = f"embedded YouTube ID is {embedded_id!r}"
+        elif path is not None:
+            reason = "recorded filename is a symlink"
+        missing[video] = reason
+
+    # A file renamed outside sync or moved before a database commit is still
+    # a confirmed pair when its embedded ID matches a known track.
+    recovered = []
+    for name, path in sorted(files.items()):
+        if not missing:
+            break
+        if name in kept or path.is_symlink() or path.suffix.lower() != ".mp3":
+            continue
+        try:
+            tags = probed[name] if name in probed else ffprobe_tags(path)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Playlist %s cannot verify %r for recovery: %s", row["id"], name, exc)
+            continue
+        video = _extract_video_id(tags)
+        if video not in missing:
+            continue
+        track = tracks[video]
+        logger.info("Playlist %s recovered track %s: %r -> %r (embedded ID matched)",
+                    row["id"], video, track["filename"], name)
+        track.update(filename=name, actual_tags=tags)
+        missing.pop(video)
+        kept.add(name)
+        recovered.append(video)
+
+    orphans = files.keys() - kept
+    for name in sorted(orphans):
+        logger.info("Playlist %s deleting unmatched file %r", row["id"], name)
+        files[name].unlink()
+    if missing or recovered:
+        with connect(DB_PATH) as db:
+            # Reinsert recovered rows together so manually swapped names can be repaired.
+            db.executemany(
+                "DELETE FROM content WHERE playlist_row = ? AND id = ?",
+                ((row["id"], video) for video in [*missing, *recovered]),
+            )
+            db.executemany(
+                """INSERT INTO content (playlist_row, id, play_order, status, filename, tags, missed)
+                   VALUES (:playlist_row, :id, :play_order, :status, :filename, :tags, :missed)""",
+                (tracks[video] for video in recovered),
+            )
+    for video, reason in missing.items():
+        logger.info("Playlist %s no usable local file for track %s (%r): %s",
+                    row["id"], video, tracks[video]["filename"], reason)
+        del tracks[video]
+    logger.info("Playlist %s local scan: matched=%d recovered=%d missing=%d orphans_deleted=%d",
+                row["id"], len(kept), len(recovered), len(missing), len(orphans))
+    return tracks, missing
+
+
+def uses_id_as_name(stem, video):
+    return stem == video or re.fullmatch(rf"{re.escape(video)}-[0-9a-f]{{32}}", stem) is not None
+
+
+def track_filename(title, video, order, reserved):
+    stem = unicodedata.normalize("NFC", title or "")
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', " ", stem)
+    stem = " ".join(stem.split()).strip(". ")
+    if not stem or uses_id_as_name(stem, video):
+        stem = f"Track {order}"
+    number = 1
+    while True:
+        suffix = ".mp3" if number == 1 else f" ({number}).mp3"
+        truncated = stem.encode("utf-8")[:240 - len(suffix)].decode("utf-8", errors="ignore").rstrip(". ")
+        filename = (truncated or "Track") + suffix
+        key = unicodedata.normalize("NFC", filename).casefold()
+        if key not in reserved:
+            reserved.add(key)
+            return filename
+        number += 1
+
+
+def prepare_tags(path, video, order, album, stored_tags=None):
+    tags = ffprobe_tags(path)
+    source = stored_tags or tags
+    target = build_target_tags(path, source, str(order), album)
+    if not source.get("title") or uses_id_as_name(target["title"], video):
+        target["title"] = f"Track {order}"
+    replay = {key: source[key] for key in ("replaygain_track_gain", "replaygain_track_peak") if key in source}
+    if len(replay) != 2:
+        replay = analyze_replaygain(path) or {}
+    target.update(replay, comment=f"youtube_id={video}")
+    _write_tags(path, target)
+    if _extract_video_id(ffprobe_tags(path)) != video:
+        raise ValueError(f"Published metadata has the wrong video ID for {video}")
+    return target
+
+
+def download_track(row, video, order, stage):
+    options = get_ytdl_opts(stage, playlist_folder=False, album_name=row["name"],
+                            suppress_logs=bool(settings.get("suppress_logs", True)))
+    options.update(
+        outtmpl=str(stage / "source.%(ext)s"), ignoreerrors=False, writeinfojson=False,
+        noplaylist=True, socket_timeout=45, retries=2, fragment_retries=3,
+    )
+    options.pop("cookiefile", None)
+    options["postprocessors"] = [{"key": "FFmpegMetadata", "add_chapters": False, "add_infojson": False}]
+    with downloader(options, stage) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video}", download=True)
+    if not info or info.get("id") != video:
+        raise ValueError(f"Download returned an unexpected video for {video}")
+    downloaded = info.get("requested_downloads") or []
+    if len(downloaded) != 1 or not downloaded[0].get("filepath"):
+        raise ValueError(f"Download did not return a source file for {video}")
+    source = Path(downloaded[0]["filepath"])
+    if source.parent != stage or not source.is_file():
+        raise ValueError(f"Download did not produce a staged source file for {video}")
+    cover = next(
+        (Path(item["filepath"]) for item in info.get("thumbnails", ()) if item.get("filepath")),
+        None,
+    )
+    path = stage / f"{video}.mp3"
+    if cover is not None and (cover.parent != stage or not cover.is_file()):
+        raise ValueError(f"Thumbnail did not produce a staged image for {video}")
+    transcode_mp3(source, path, cover)
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name", "-of", "csv=p=0", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    if probe.returncode or probe.stdout.strip() != "mp3":
+        raise ValueError(f"Download did not produce a verified MP3 for {video}")
+    tags = prepare_tags(path, video, order, row["name"])
+    return path, tags
+
+
+def transcode_mp3(source, path, cover):
+    command = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source)]
+    if cover is not None:
+        command.extend(["-i", str(cover)])
+    command.extend(["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "192k", "-id3v2_version", "3"])
+    audio_filter = _build_audio_filter_chain(settings.get("postprocessing_trim_silence_seconds"))
+    if audio_filter:
+        command.extend(["-af", audio_filter])
+    if cover is not None:
+        command.extend([
+            "-map", "1:v:0", "-c:v", "mjpeg",
+            "-vf", "scale=1000:1000:force_original_aspect_ratio=decrease",
+            "-frames:v", "1", "-disposition:v:0", "attached_pic",
+        ])
+    result = subprocess.run([*command, str(path)], capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "FFmpeg could not convert the staged MP3")
+
+
+def remote_failure_status(error):
+    message = str(error).lower()
+    if any(hint in message for hint in UNAVAILABLE_PLAYLIST):
+        return "DELETED"
+    details = getattr(error, "exc_info", None)
+    wrapped = details[1] if details else error
+    cause = getattr(wrapped, "cause", None) or wrapped
+    if isinstance(cause, (HTTPError, TransportError)) or any(hint in message for hint in (
+        "http error", "connection", "timed out", "network", "unreachable",
+        "temporary failure in name resolution", "unable to download webpage",
+    )):
+        return "UNREACHABLE"
+    return None
+
+
+def record_result(row_id, status, error=None, *, reset_removals=False):
+    with connect(DB_PATH) as db:
+        if reset_removals:
+            db.execute("UPDATE content SET missed = 0 WHERE playlist_row = ? AND missed <> 0", (row_id,))
+        db.execute(
+            "UPDATE playlist SET status = ?, sync_error = ? WHERE id = ?",
+            (status, error[:1000] if error else None, row_id),
+        )
+
+
+def sync_playlist(row, stage, begin_publishing):
+    started = time.monotonic()
+    logger.info("Playlist %s sync started: owner=%s playlist_id=%s name=%r",
+                row["id"], row["owner"], row["playlist_id"], row["name"])
+    folder = playlist_folder(row)
+    tracks, missing = reconcile(row, folder)
+    try:
+        targets, complete = remote_playlist(row["playlist_id"], stage)
+    except Exception as exc:
+        status = remote_failure_status(exc)
+        logger.warning("Playlist %s %s: %s", row["id"], status, exc)
+        record_result(row["id"], status, str(exc), reset_removals=True)
+        return {"status": status or "failed"}
+
+    pending_removals = {
+        video: track["missed"] + 1 if complete else 0
+        for video, track in tracks.items() if video not in targets
+    }
+    removals = {video for video, count in pending_removals.items() if count >= 2}
+    changes = {}
+    staged = {}
+    renames = {}
+    reserved = {unicodedata.normalize("NFC", path.name).casefold() for path in folder.iterdir()}
+    for video, track in tracks.items():
+        filename = track["filename"]
+        if filename and video not in removals and uses_id_as_name(Path(filename).stem, video):
+            title = track["actual_tags"].get("title") or json.loads(track["tags"]).get("title")
+            new_filename = track_filename(title, video, targets.get(video, track["play_order"]), reserved)
+            renames[video] = new_filename
+            changes[video] = (track["play_order"], "OK", new_filename, track["tags"])
+
+    to_download = targets.keys() - tracks.keys()
+    held = len(pending_removals) - len(removals)
+    logger.info(
+        "Playlist %s plan: remote=%d complete=%s matched=%d downloads_needed=%d filename_updates=%d "
+        "removals_confirmed=%d removals_held=%d",
+        row["id"], len(targets), complete, len(targets) - len(to_download), len(to_download),
+        len(renames), len(removals), held,
+    )
+    errors = []
+    downloaded = 0
+    retagged = 0
+    unavailable = 0
+    end = max((track["play_order"] for track in tracks.values()), default=0)
+    for video, order in targets.items():
+        track = tracks.get(video)
+        if not complete:
+            # Preserve known ordering on partial results and append discoveries.
+            order = track["play_order"] if track else end + order
+        if track and track["status"] == "DELETED":
+            if track["play_order"] != order:
+                changes[video] = (order, "DELETED", None, "{}")
+            continue
+        if track:
+            tags = json.loads(track["tags"])
+            tag_updates = []
+            if tags.get("track") != str(order):
+                tag_updates.append(f"track number {tags.get('track')!r} -> {order}")
+            if tags.get("comment") != f"youtube_id={video}":
+                tag_updates.append("missing canonical YouTube ID tag")
+            if row["name"] and tags.get("album") != row["name"]:
+                tag_updates.append("album changed")
+            differing = [key for key, value in tags.items() if track["actual_tags"].get(key) != value]
+            if differing:
+                tag_updates.append(f"file tags differ: {', '.join(differing)}")
+            if not tag_updates:
+                logger.debug("Playlist %s keeping track %s (%r): file and tags match",
+                             row["id"], video, track["filename"])
+                continue
+            logger.info("Playlist %s updating tags locally for %s (%r): %s",
+                        row["id"], video, track["filename"], "; ".join(tag_updates))
+            source = folder / track["filename"]
+            path = stage / f"tags-{video}.mp3"
+            shutil.copyfile(source, path)
+            stored_tags = tags if tags.get("comment") == f"youtube_id={video}" else None
+            prepared = prepare_tags(path, video, order, row["name"], stored_tags)
+            filename = renames.get(video, track["filename"])
+            retagged += 1
+        else:
+            reason = missing.get(video, "no saved content record")
+            logger.info("Playlist %s downloading track %s (position %d): %s", row["id"], video, order, reason)
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"{video}-", dir=stage) as scratch:
+                    path, prepared = download_track(row, video, order, Path(scratch))
+                    path = path.rename(stage / f"{video}.mp3")
+            except Exception as exc:
+                if any(hint in str(exc).lower() for hint in UNAVAILABLE_VIDEO):
+                    changes[video] = (order, "DELETED", None, "{}")
+                    unavailable += 1
+                    logger.info("Playlist %s track %s marked unavailable: %s", row["id"], video, exc)
+                else:
+                    logger.warning("Playlist %s track %s failed during download or processing: %s",
+                                   row["id"], video, exc, exc_info=True)
+                    errors.append(f"{video}: {exc}")
+                continue
+            filename = track_filename(prepared.get("title"), video, order, reserved)
+            downloaded += 1
+        changes[video] = (order, "OK", filename, json.dumps(prepared))
+        staged[video] = path
+
+    begin_publishing()
+    for video in removals:
+        filename = tracks[video]["filename"]
+        if filename:
+            logger.info("Playlist %s removing track %s (%r): absent from two complete scans",
+                        row["id"], video, filename)
+            (folder / filename).unlink(missing_ok=True)
+    for video, filename in renames.items():
+        old_filename = tracks[video]["filename"]
+        if video not in staged:
+            (folder / old_filename).rename(folder / filename)
+        logger.info("Playlist %s renaming track %s locally: %r -> %r", row["id"], video, old_filename, filename)
+    for video, path in staged.items():
+        destination = folder / changes[video][2]
+        if video in tracks:
+            (folder / tracks[video]["filename"]).unlink(missing_ok=True)
+        path.chmod(0o774)
+        shutil.move(path, destination)
+        logger.info("Playlist %s published %s: %r", row["id"], video, destination.name)
+
+    if not complete:
+        errors.append("Remote playlist listing could not be confirmed complete")
+    if pending_removals.keys() - removals and complete:
+        errors.append("Waiting for a second complete scan to confirm removals")
+    status = "SYNCED" if not errors else None
+    with connect(DB_PATH) as db:
+        db.executemany("DELETE FROM content WHERE playlist_row = ? AND id = ?",
+                       ((row["id"], video) for video in removals))
+        db.execute("UPDATE content SET missed = 0 WHERE playlist_row = ? AND missed <> 0", (row["id"],))
+        db.executemany("UPDATE content SET missed = ? WHERE playlist_row = ? AND id = ?",
+                       ((count, row["id"], video) for video, count in pending_removals.items() if video not in removals))
+        db.executemany(
+            """INSERT INTO content (playlist_row, id, play_order, status, filename, tags)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(playlist_row, id) DO UPDATE SET
+                   play_order = excluded.play_order, status = excluded.status,
+                   filename = excluded.filename, tags = excluded.tags""",
+            ((row["id"], video, *change) for video, change in changes.items()),
+        )
+        db.execute(
+            "UPDATE playlist SET status = ?, sync_error = ? WHERE id = ?",
+            (status, "; ".join(errors)[:1000] if errors else None, row["id"]),
+        )
+    logger.info(
+        "Playlist %s finished: status=%s downloaded=%d retagged=%d renamed=%d removed=%d "
+        "unavailable=%d download_failures=%d elapsed=%.1fs",
+        row["id"], status or "pending", downloaded, retagged, len(renames), len(removals),
+        unavailable, len(to_download) - downloaded - unavailable, time.monotonic() - started,
+    )
+    return {"status": status or "pending", "published": len(staged), "downloaded": downloaded,
+            "renamed": len(renames), "removed": len(removals)}
+
+
+def run_global_sync(requested_at=None, *, manual=False):
+    initialize(DB_PATH)
+    with DB_PATH.with_name(f"{DB_PATH.name}.sync-lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "skipped", "playlists": 0}
+        return sync_all_playlists(requested_at, manual=manual)
+
+
+def sync_all_playlists(requested_at, *, manual):
+    now = time.time()
+    interval = SYNC_INTERVAL + random.uniform(0, SYNC_JITTER)
+    with connect(DB_PATH) as db:
+        schedule = db.execute("SELECT * FROM sync_state WHERE id = 1").fetchone()
+        if (not manual and schedule["next_sync_at"] > now) or (
+            requested_at is not None and schedule["started_at"] >= requested_at
+        ):
+            return {"status": "skipped", "playlists": 0}
+        db.execute("UPDATE sync_state SET next_sync_at = ?, started_at = ? WHERE id = 1", (now + interval, now))
+        playlist_ids = [
+            row["id"] for row in db.execute(
+                """SELECT p.id FROM playlist p JOIN user u ON u.name = p.owner
+                   WHERE p.active = 1 AND u.active = 1 AND p.status IS NOT 'DELETED'
+                   ORDER BY p.id"""
+            )
+        ]
+
+    results = []
+    logger.info("Global sync started: trigger=%s eligible_playlists=%d", "manual" if manual else "beat", len(playlist_ids))
+    for row_id in playlist_ids:
+        if worker_state.should_stop is not None:
+            return {"status": "interrupted", "playlists": len(results)}
+        with connect(DB_PATH) as db:
+            row = db.execute(
+                """SELECT p.* FROM playlist p JOIN user u ON u.name = p.owner
+                   WHERE p.id = ? AND p.active = 1 AND u.active = 1 AND p.status IS NOT 'DELETED'""",
+                (row_id,),
+            ).fetchone()
+        if row is None:
+            continue
+        try:
+            with shutdown_window() as begin_publishing:
+                workspace = TEMP_BASE_PATH / ".playlist-sync" / str(row_id)
+                workspace.mkdir(parents=True, exist_ok=True, mode=0o2770)
+                for stale in workspace.glob("run-*"):
+                    if stale.is_dir() and not stale.is_symlink():
+                        shutil.rmtree(stale)
+                with tempfile.TemporaryDirectory(prefix="run-", dir=workspace) as scratch:
+                    result = sync_playlist(row, Path(scratch), begin_publishing)
+        except SyncInterrupted as exc:
+            logger.info("Playlist %s: %s", row_id, exc)
+            return {"status": "interrupted", "playlists": len(results)}
+        except Exception as exc:
+            logger.exception("Playlist %s sync failed", row_id)
+            record_result(row_id, None, str(exc), reset_removals=True)
+            result = {"status": "failed"}
+        results.append(result | {"playlist_row": row_id})
+
+    with connect(DB_PATH) as db:
+        db.execute("UPDATE sync_state SET next_sync_at = ? WHERE id = 1", (time.time() + interval,))
+    status = "success" if all(result["status"] == "SYNCED" for result in results) else "partial"
+    logger.info("Global sync finished: status=%s playlists=%d automated_cooldown=%.0fs", status, len(results), interval)
+    return {"status": status, "playlists": len(results), "results": results}
 
 
 @celery.task
 def schedule_scan():
-	"""
-	Schedule the enqueue-all task with configured jitter.
-
-	Input:
-		None.
-	Purpose:
-		Apply scan cadence jitter before queueing playlist sync tasks.
-	Output:
-		Dictionary with scheduling metadata.
-	"""
-	extra_minutes = max(0, scan_wait_extra_maximum_minutes)
-	countdown_seconds = random.randint(0, extra_minutes * 60) if extra_minutes else 0
-	active_batch_id = _current_sync_batch_id()
-	if active_batch_id:
-		logger.info(
-			"Skipping enqueue_all because sync batch is still active batch_id=%s countdown_seconds=%d base_minutes=%d extra_max_minutes=%d",
-			active_batch_id,
-			countdown_seconds,
-			scan_wait_minutes,
-			extra_minutes,
-		)
-		return {
-			"scheduled": False,
-			"reason": "sync_in_progress",
-			"batch_id": active_batch_id,
-			"countdown_seconds": countdown_seconds,
-			"base_minutes": scan_wait_minutes,
-			"extra_max_minutes": extra_minutes,
-		}
-	logger.info(
-		"Scheduling enqueue_all with jitter countdown_seconds=%d base_minutes=%d extra_max_minutes=%d",
-		countdown_seconds,
-		scan_wait_minutes,
-		extra_minutes,
-	)
-	enqueue_all.apply_async(countdown=countdown_seconds)
-	return {
-		"scheduled": True,
-		"countdown_seconds": countdown_seconds,
-		"base_minutes": scan_wait_minutes,
-		"extra_max_minutes": extra_minutes,
-	}
+    return run_global_sync()
 
 
-@celery.task(bind=True, max_retries=3)
-def sync(self, owner: str, playlist: str, url: str | None = None, batch_id: str | None = None):
-	"""
-	Sync a single playlist using the scan-sync workflow.
-
-	Input:
-		owner: Playlist owner.
-		playlist: Playlist ID.
-		url: Optional playlist URL override.
-	Purpose:
-		Fetch remote playlist state, diff against local archive, and apply download/delete sync.
-	Output:
-		Dictionary summarizing sync actions and cleanup counters.
-	"""
-	#Fetching remote playlist information.
-	playlist_url = url or f"https://www.youtube.com/playlist?list={playlist}"
-	playlist_temp_dir = TEMP_BASE_PATH / f"{owner}_{playlist}"
-	should_finish_batch = batch_id is not None
-
-	try:
-		remote_fetch = extract_remote_playlist_targets(playlist_url)
-		remote_status = str(remote_fetch.get("status") or "unavailable")
-		if remote_status != "ok":
-			return {
-				"status": "skipped",
-				"mode": "remote_untrusted",
-				"owner": owner,
-				"playlist": playlist,
-				"remote_status": remote_status,
-				"skipped_reason": remote_fetch.get("reason") or "Remote state unavailable",
-			}
-
-		remote_targets = list(remote_fetch.get("targets") or [])
-		
-		# Handle disconnections, if remote_targets return nothing
-		remote_target_ids = [target["id"] for target in remote_targets]
-		remote_id_set = set(remote_target_ids)
-
-		#Check if local copy exist.
-		playlist_folder = DATA_ROOT_PATH / owner / playlist
-		_ensure_playlist_copy(playlist_folder)
-
-		#Scan local copy to make sure all files are accounted for in archive.json.
-		archive_map = load_archive_map(playlist_folder)
-		archive_map, reconciliation_archive_removed, reconciliation_files_removed = _reconcile_local_archive(
-			playlist_folder,
-			archive_map,
-		)
-		if reconciliation_archive_removed or reconciliation_files_removed:
-			save_archive_map(playlist_folder, archive_map)
-
-		#Compare with local copy in archive.json.
-		local_ids_before = set(archive_map.values())
-
-		#Get diff to find remove and download ids.
-		removed_id_set = local_ids_before - remote_id_set
-		missing_ids = remote_id_set - local_ids_before
-
-		# If diff is larger than 10 and updated target list is exactly 100, skip due to pagination error
-		diff_size = len(removed_id_set) + len(missing_ids)
-
-		if diff_size > 10 and len(remote_target_ids) == 100:
-			logger.warning(
-				"Skipping sync for %s/%s due to suspected playlist pagination error: "
-				"diff_size=%d remote_targets=%d local_ids_before=%d removed=%d missing=%d",
-				owner,
-				playlist,
-				diff_size,
-				len(remote_target_ids),
-				len(local_ids_before),
-				len(removed_id_set),
-				len(missing_ids),
-			)
-			return {
-				"status": "skipped",
-				"mode": "suspected_pagination_error",
-				"owner": owner,
-				"playlist": playlist,
-				"remote_targets": len(remote_target_ids),
-				"local_ids_before": len(local_ids_before),
-				"diff_size": diff_size,
-				"removed_ids": len(removed_id_set),
-				"missing_ids": len(missing_ids),
-				"skipped_reason": "Remote target list is exactly 100 and diff is larger than 10",
-			}
-
-			#If none, exit.
-			if not removed_id_set and not missing_ids:
-				return {
-					"status": "success",
-					"mode": "noop",
-					"owner": owner,
-					"playlist": playlist,
-					"removed_ids": 0,
-					"missing_ids": 0,
-				}
-
-		#Create a directory in temp with format <user>_<playlist_id>.
-		playlist_temp_dir.mkdir(parents=True, exist_ok=True)
-
-		#Download all download ids to it with ytdlp.
-		playlist_name = asyncio.run(_get_playlist_name(owner, playlist))
-		missing_targets = [target for target in remote_targets if target["id"] in missing_ids]
-		suppress_logs = bool(config.get(config.get("current", ""), {}).get("suppress_logs", True))
-		print(f"Trying to download {len(missing_targets)} targets")
-		successful_download_ids = download_missing_videos(
-			playlist_temp_dir,
-			missing_targets,
-			album_name=playlist_name,
-			suppress_logs=suppress_logs,
-		)
-
-		#If download fails, skip and remove from target list.
-		failed_download_ids = missing_ids - successful_download_ids
-		if failed_download_ids:
-			logger.warning(
-				"Skipping failed downloads from target list for %s/%s ids=%s",
-				owner,
-				playlist,
-				sorted(failed_download_ids),
-			)
-		remote_target_ids = [video_id for video_id in remote_target_ids if video_id not in failed_download_ids]
-		print(f"Finished downloading, trying to clean up metadata for {len(remote_target_ids)} targets")
-		return _finalize_playlist_sync(
-			owner=owner,
-			playlist=playlist,
-			removed_ids=removed_id_set,
-			remote_target_ids=remote_target_ids,
-			local_ids_before=local_ids_before,
-			playlist_temp_dir=playlist_temp_dir,
-			successful_download_ids=successful_download_ids,
-			reconciliation_archive_removed=reconciliation_archive_removed,
-			reconciliation_files_removed=reconciliation_files_removed,
-		)
-	except Exception as e:
-		if self.request.retries < self.max_retries:
-			should_finish_batch = False
-			raise self.retry(exc=e, countdown=int(random.randint(2, 2) + 3 ** self.request.retries))
-		raise
-	finally:
-		if should_finish_batch:
-			_finish_sync_batch(batch_id=batch_id or "", task_id=self.request.id)
-		if playlist_temp_dir.exists():
-			shutil.rmtree(playlist_temp_dir)
-
-
-def validate(owner: str, playlist: str) -> dict:
-	"""
-	Validate local playlist integrity and report issues.
-
-	Input:
-		owner: Playlist owner.
-		playlist: Playlist ID.
-	Purpose:
-		Check local files for simple integrity issues.
-	Output:
-		Dictionary with issue list.
-	"""
-	playlist_folder = DATA_ROOT_PATH / owner / playlist
-	issues: list[dict] = []
-
-	if not playlist_folder.exists():
-		issues.append({"issue": "missing_directory"})
-		return {"owner": owner, "playlist": playlist, "issues": issues}
-
-	zero_byte_files = [p.name for p in playlist_folder.glob("*.mp3") if p.stat().st_size == 0]
-	if zero_byte_files:
-		issues.append({"issue": "zero_byte_files", "count": len(zero_byte_files)})
-
-	return {"owner": owner, "playlist": playlist, "issues": issues}
-
-def sanitize() -> dict:
-	"""
-	Delete local data for inactive playlists or deactivated users.
-
-	Input:
-		None.
-	Purpose:
-		Remove local folders for playlists/users that are inactive in the DB.
-	Output:
-		Dictionary with removed playlist count.
-	"""
-	removed = 0
-
-	async def fetch_inactive():
-		async with aiosqlite.connect(DB_PATH) as db:
-			db.row_factory = aiosqlite.Row
-			cur = await db.execute(
-				"""
-				SELECT p.playlist_id, p.owner
-				FROM playlist p
-				JOIN user u ON p.owner = u.name
-				WHERE p.active = 0 OR u.active = 0
-				"""
-			)
-			return await cur.fetchall()
-
-	rows = asyncio.run(fetch_inactive())
-	for row in rows:
-		playlist_folder = DATA_ROOT_PATH / row["owner"] / row["playlist_id"]
-		if playlist_folder.exists():
-			shutil.rmtree(playlist_folder, ignore_errors=True)
-			removed += 1
-
-	return {"status": "success", "removed_playlists": removed}
-
-
-@celery.task(bind=True, max_retries=3)
-def enqueue_all(self):
-	"""
-	Queue sync tasks for all active playlists.
-
-	Input:
-		None.
-	Purpose:
-		Fetch active playlists from DB and enqueue one sync task per playlist.
-	Output:
-		Dictionary containing queued task count.
-	"""
-	try:
-		async def fetch_playlists():
-			async with aiosqlite.connect(DB_PATH) as db:
-				db.row_factory = aiosqlite.Row
-				cur = await db.execute(
-					"SELECT owner, playlist_id FROM playlist WHERE active = 1"
-				)
-				return await cur.fetchall()
-
-		rows = asyncio.run(fetch_playlists())
-		batch_id = uuid.uuid4().hex
-		if not _start_sync_batch(batch_id):
-			logger.info("Skipping enqueue_all because another sync batch is already active batch_id=%s", batch_id)
-			return {
-				"status": "skipped",
-				"reason": "sync_in_progress",
-				"queued": 0,
-				"playlists": len(rows),
-				"mode": "enqueue_all",
-			}
-		queued = 0
-		for row in rows:
-			owner = row["owner"]
-			playlist_id = row["playlist_id"]
-			playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
-			task_id = uuid.uuid4().hex
-			remaining_key = _sync_batch_remaining_key(batch_id)
-			try:
-				redis_client.sadd(remaining_key, task_id)
-				sync.apply_async(
-					kwargs={
-						"owner": owner,
-						"playlist": playlist_id,
-						"url": playlist_url,
-						"batch_id": batch_id,
-					},
-					task_id=task_id,
-				)
-			except Exception:
-				logger.exception(
-					"Failed to enqueue sync task batch_id=%s task_id=%s owner=%s playlist=%s",
-					batch_id,
-					task_id,
-					owner,
-					playlist_id,
-				)
-				try:
-					redis_client.srem(remaining_key, task_id)
-				except redis.RedisError:
-					logger.exception(
-						"Failed to remove failed sync task from batch batch_id=%s task_id=%s",
-						batch_id,
-						task_id,
-					)
-				continue
-			queued += 1
-
-		if queued == 0:
-			redis_client.delete(SYNC_BATCH_ACTIVE_KEY)
-			redis_client.delete(_sync_batch_remaining_key(batch_id))
-			return {
-				"status": "success",
-				"queued": 0,
-				"playlists": len(rows),
-				"mode": "enqueue_all",
-				"batch_id": batch_id,
-			}
-
-		return {
-			"status": "success",
-			"queued": queued,
-			"playlists": len(rows),
-			"mode": "enqueue_all",
-			"batch_id": batch_id,
-		}
-	except Exception as e:
-		raise self.retry(exc=e, countdown=60)
-
-
+@celery.task
+def enqueue_all(requested_at=None):
+    return run_global_sync(requested_at, manual=True)

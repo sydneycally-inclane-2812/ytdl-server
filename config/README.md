@@ -30,17 +30,10 @@ Main application configuration file with the following options:
 
 ### Worker Behavior
 
-- **`sleep_interval`**: Base sleep time in seconds between worker polling cycles  
-  Example: `2`
-
-- **`max_sleep_interval`**: Maximum sleep interval in seconds for exponential backoff. No need to set too high because the postprocess encoding process adds some padding to this
-  Example: `4`
-
-- **`scan_wait`**: Wait time in seconds before starting a scan operation. This is to randomize scanning interval to avoid being flagged as bot scraping
-  Example: `5`
-
-- **`scan_wait_extra_maximum`**: Maximum additional random wait time in seconds added to scan_wait  
-  Example: `1`
+- **`sleep_interval`** and **`max_sleep_interval`** set the lower and upper delay in seconds between yt-dlp media downloads.
+- **`scan_wait`** sets the minimum number of minutes between automated global syncs.
+- **`scan_wait_extra_maximum`** adds up to this many random minutes to the global backoff.
+- **`js_runtimes`** accepts `deno` to use the service PATH or `deno:/absolute/path/to/deno` for an explicit binary.
 
 ### Post-Processing
 

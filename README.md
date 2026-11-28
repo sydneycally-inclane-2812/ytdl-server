@@ -20,32 +20,41 @@ FastAPI application handling:
 - Database operations and state management
 - Systemd service integration for production deployment
 
-### Celery Workers
-Background task processors execute a single pass:
-- Step 1 - **Scan**: retrieves the playlist information remotely and compare with local repository
-- Step 2 - **Sync**: if difference is found, download differences to temp folder and copy files over once processing is done. 
+### Global playlist sync
 
-### File Organization
-```
-{user}/{playlist}/{songname}.mp3
-```
+A single Celery worker with concurrency 1 syncs all active playlists in one run.
+Celery Beat uses the global backoff configured in `scan_wait` and
+`scan_wait_extra_maximum`. `POST /api/tasks/enqueue` requests a manual global
+run and bypasses that backoff.
 
-Example:
-``` bash
-ytdl                                                     # Data root
-└── dat                                                  # User name
-    ├── PLHCOl0MkeyVlfo1xp75jEdRS*********               # Playlist ID from Youtube
-    │   ├── 17さいのうた。 ⧸ 『ユイカ』【MV】.mp3           # Human readable file names
-    │   ├── archive.json                                 # Maps filenames back to their respective urls
-	... ...
-```
+The first sync of an existing playlist imports its `archive.json` into SQLite.
+Keep the legacy archive available for that first sync. If a legacy playlist
+contains MP3s and has no archive, the worker records an error and leaves those
+files in place. After migration, SQLite owns the filenames, ordering, and
+published tags. At the start of each sync, the worker deletes unmatched files
+and drops rows for missing files. Two complete remote listings must confirm an
+absent track before the worker deletes it from the local copy.
+
+Downloads and updates to existing tags are prepared in staging. If the worker
+is asked to stop during staging, it removes those temporary files. If shutdown
+starts during publishing, the current playlist has up to 60 seconds to finish
+its file moves and database updates. A later sync reconciles any mismatches
+left by an interrupted publish.
+
+### File organization
+
+Playlists live under `{user}/{playlist_id}/`. MP3 filenames use the track title,
+with a numeric suffix when two names collide. The YouTube ID is stored in the
+MP3 comment and in SQLite. Sync renames older ID-based filenames from their
+title tags using the existing local files.
 
 ## Prerequisites
 
 - Python >= 3.11
 - ffmpeg
 - Redis (for Celery task queue)
-- yt-dlp
+- yt-dlp and yt-dlp-ejs
+- Deno, executable by both service accounts
 
 ## Installation
 
@@ -131,6 +140,11 @@ The server exposes REST endpoints for:
 - Configuring worker behavior
 
 Access API documentation at `http://localhost:<8081 or your preconfigured port in config/app_config.json>/docs` when running.
+
+Administrators can call `GET /api/user/get_all` or
+`GET /api/playlist/get_all?include_all=true` with the configured `PASSKEY`
+in the `X-Passkey` header. The playlist response includes sync status and the
+most recent sync error when one is recorded.
 
 ## Development
 

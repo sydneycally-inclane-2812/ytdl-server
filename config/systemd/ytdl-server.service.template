@@ -19,8 +19,8 @@ EnvironmentFile=-{{PROJECT_ROOT}}/.env
 ExecStart={{PROJECT_ROOT}}/scripts/server-runner.sh
 Restart=always
 RestartSec=3
-KillMode=control-group
-TimeoutStopSec=300
+KillMode=mixed
+TimeoutStopSec=70
 StandardOutput=journal
 StandardError=journal
 
