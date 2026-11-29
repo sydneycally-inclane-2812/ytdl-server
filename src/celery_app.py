@@ -20,7 +20,7 @@ from celery.worker import state as worker_state
 from yt_dlp.networking.exceptions import HTTPError, TransportError
 
 from helpers import SolverYoutubeDL, _build_audio_filter_chain, get_ytdl_opts
-from metadata_cleanup import _extract_video_id, _write_tags, analyze_replaygain, build_target_tags, ffprobe_tags
+from metadata_cleanup import _extract_video_id, _write_tags, analyze_replaygain, build_target_tags, ffprobe_tags, probe_mp3
 from sync_database import connect, initialize
 
 homedir = Path(__file__).resolve().parent.parent
@@ -45,6 +45,8 @@ celery.conf.update(
 SYNC_INTERVAL = max(1, int(settings.get("scan_wait", 12))) * 60
 SYNC_JITTER = max(0, int(settings.get("scan_wait_extra_maximum", 0))) * 60
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+# The cover-art regression produced 0.048-second MP3s that still had valid tags.
+MIN_AUDIO_SECONDS = 0.1
 UNAVAILABLE_VIDEO = (
     "private video", "video is private", "video unavailable", "video is unavailable",
     "has been removed", "members-only",
@@ -204,7 +206,11 @@ def import_archive(row, folder):
         path = files.get(name)
         if path is None or path.is_symlink():
             continue
-        tags = ffprobe_tags(path)
+        try:
+            tags, _ = probe_mp3(path)
+        except RuntimeError:
+            # Keep the archive mapping for unreadable audio so it can be repaired.
+            tags = {}
         if _extract_video_id(tags) in (None, video):
             # Legacy cleanup could strip the only embedded URL. The validated
             # archive provides the ID for those files until the next tag write.
@@ -237,12 +243,18 @@ def reconcile(row, folder):
         path = files.get(track["filename"])
         reason = "recorded filename is missing"
         if path is not None and not path.is_symlink():
-            actual_tags = ffprobe_tags(path)
-            probed[path.name] = actual_tags
+            try:
+                actual_tags, duration = probe_mp3(path)
+            except RuntimeError as exc:
+                # Keep the known path and row until a verified replacement is ready.
+                track.update(actual_tags={}, audio_problem=f"cannot read saved MP3: {exc}")
+                kept.add(path.name)
+                continue
+            probed[path.name] = (actual_tags, duration)
             embedded_id = _extract_video_id(actual_tags)
             old_tags = json.loads(track["tags"])
             if embedded_id == video or (embedded_id is None and actual_tags == old_tags):
-                track["actual_tags"] = actual_tags
+                track.update(actual_tags=actual_tags, audio_problem=audio_problem(duration))
                 kept.add(path.name)
                 continue
             reason = f"embedded YouTube ID is {embedded_id!r}"
@@ -259,7 +271,7 @@ def reconcile(row, folder):
         if name in kept or path.is_symlink() or path.suffix.lower() != ".mp3":
             continue
         try:
-            tags = probed[name] if name in probed else ffprobe_tags(path)
+            tags, duration = probed[name] if name in probed else probe_mp3(path)
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             logger.warning("Playlist %s cannot verify %r for recovery: %s", row["id"], name, exc)
             continue
@@ -269,7 +281,7 @@ def reconcile(row, folder):
         track = tracks[video]
         logger.info("Playlist %s recovered track %s: %r -> %r (embedded ID matched)",
                     row["id"], video, track["filename"], name)
-        track.update(filename=name, actual_tags=tags)
+        track.update(filename=name, actual_tags=tags, audio_problem=audio_problem(duration))
         missing.pop(video)
         kept.add(name)
         recovered.append(video)
@@ -297,6 +309,14 @@ def reconcile(row, folder):
     logger.info("Playlist %s local scan: matched=%d recovered=%d missing=%d orphans_deleted=%d",
                 row["id"], len(kept), len(recovered), len(missing), len(orphans))
     return tracks, missing
+
+
+def audio_problem(duration):
+    if duration is None:
+        return "no MP3 audio stream with a measurable duration"
+    if duration < MIN_AUDIO_SECONDS:
+        return f"MP3 audio lasts only {duration:.3f}s"
+    return None
 
 
 def uses_id_as_name(stem, video):
@@ -364,19 +384,40 @@ def download_track(row, video, order, stage):
     if cover is not None and (cover.parent != stage or not cover.is_file()):
         raise ValueError(f"Thumbnail did not produce a staged image for {video}")
     transcode_mp3(source, path, cover)
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-         "stream=codec_name", "-of", "csv=p=0", str(path)],
-        capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-    )
-    if probe.returncode or probe.stdout.strip() != "mp3":
-        raise ValueError(f"Download did not produce a verified MP3 for {video}")
     tags = prepare_tags(path, video, order, row["name"])
+    _, duration = probe_mp3(path)
+    problem = audio_problem(duration)
+    if problem:
+        raise ValueError(f"MP3 verification failed for {video}: {problem}")
+    expected = info.get("duration")
+    if (
+        not _build_audio_filter_chain(settings.get("postprocessing_trim_silence_seconds"))
+        and isinstance(expected, (int, float))
+        and duration < expected - max(1, expected * 0.10)
+    ):
+        raise ValueError(f"MP3 verification failed for {video}: audio lasts {duration:.2f}s, "
+                         f"expected {expected:.2f}s from YouTube")
     return path, tags
 
 
 def transcode_mp3(source, path, cover):
-    command = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source)]
+    if cover is not None:
+        # Limit frames only in the separate image command. A frame limit in
+        # the MP3 mux can end all output streams after the cover is written.
+        with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+            jpeg = Path(scratch) / "cover.jpg"
+            run_ffmpeg([
+                "-i", str(cover), "-map", "0:v:0",
+                "-vf", "scale=1000:1000:force_original_aspect_ratio=decrease",
+                "-frames:v", "1", "-update", "1", str(jpeg),
+            ])
+            encode_mp3(source, path, jpeg)
+    else:
+        encode_mp3(source, path, None)
+
+
+def encode_mp3(source, path, cover):
+    command = ["-i", str(source)]
     if cover is not None:
         command.extend(["-i", str(cover)])
     command.extend(["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "192k", "-id3v2_version", "3"])
@@ -384,14 +425,17 @@ def transcode_mp3(source, path, cover):
     if audio_filter:
         command.extend(["-af", audio_filter])
     if cover is not None:
-        command.extend([
-            "-map", "1:v:0", "-c:v", "mjpeg",
-            "-vf", "scale=1000:1000:force_original_aspect_ratio=decrease",
-            "-frames:v", "1", "-disposition:v:0", "attached_pic",
-        ])
-    result = subprocess.run([*command, str(path)], capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+        command.extend(["-map", "1:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"])
+    run_ffmpeg([*command, str(path)])
+
+
+def run_ffmpeg(args):
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", *args],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=300,
+    )
     if result.returncode:
-        raise ValueError(result.stderr.strip() or "FFmpeg could not convert the staged MP3")
+        raise ValueError(result.stderr.strip() or "FFmpeg could not process the staged media")
 
 
 def remote_failure_status(error):
@@ -442,21 +486,23 @@ def sync_playlist(row, stage, begin_publishing):
     staged = {}
     renames = {}
     reserved = {unicodedata.normalize("NFC", path.name).casefold() for path in folder.iterdir()}
+    repairs = {video: track["audio_problem"] for video, track in tracks.items() if track.get("audio_problem")}
     for video, track in tracks.items():
         filename = track["filename"]
-        if filename and video not in removals and uses_id_as_name(Path(filename).stem, video):
+        if filename and video not in removals and video not in repairs and uses_id_as_name(Path(filename).stem, video):
             title = track["actual_tags"].get("title") or json.loads(track["tags"]).get("title")
             new_filename = track_filename(title, video, targets.get(video, track["play_order"]), reserved)
             renames[video] = new_filename
             changes[video] = (track["play_order"], "OK", new_filename, track["tags"])
 
-    to_download = targets.keys() - tracks.keys()
+    to_repair = targets.keys() & repairs.keys()
+    to_download = (targets.keys() - tracks.keys()) | to_repair
     held = len(pending_removals) - len(removals)
     logger.info(
-        "Playlist %s plan: remote=%d complete=%s matched=%d downloads_needed=%d filename_updates=%d "
+        "Playlist %s plan: remote=%d complete=%s matched=%d downloads_needed=%d repairs_needed=%d filename_updates=%d "
         "removals_confirmed=%d removals_held=%d",
         row["id"], len(targets), complete, len(targets) - len(to_download), len(to_download),
-        len(renames), len(removals), held,
+        len(to_repair), len(renames), len(removals), held,
     )
     errors = []
     downloaded = 0
@@ -472,7 +518,7 @@ def sync_playlist(row, stage, begin_publishing):
             if track["play_order"] != order:
                 changes[video] = (order, "DELETED", None, "{}")
             continue
-        if track:
+        if track and video not in to_repair:
             tags = json.loads(track["tags"])
             tag_updates = []
             if tags.get("track") != str(order):
@@ -498,14 +544,14 @@ def sync_playlist(row, stage, begin_publishing):
             filename = renames.get(video, track["filename"])
             retagged += 1
         else:
-            reason = missing.get(video, "no saved content record")
+            reason = repairs.get(video) or missing.get(video, "no saved content record")
             logger.info("Playlist %s downloading track %s (position %d): %s", row["id"], video, order, reason)
             try:
                 with tempfile.TemporaryDirectory(prefix=f"{video}-", dir=stage) as scratch:
                     path, prepared = download_track(row, video, order, Path(scratch))
                     path = path.rename(stage / f"{video}.mp3")
             except Exception as exc:
-                if any(hint in str(exc).lower() for hint in UNAVAILABLE_VIDEO):
+                if track is None and any(hint in str(exc).lower() for hint in UNAVAILABLE_VIDEO):
                     changes[video] = (order, "DELETED", None, "{}")
                     unavailable += 1
                     logger.info("Playlist %s track %s marked unavailable: %s", row["id"], video, exc)
@@ -514,7 +560,7 @@ def sync_playlist(row, stage, begin_publishing):
                                    row["id"], video, exc, exc_info=True)
                     errors.append(f"{video}: {exc}")
                 continue
-            filename = track_filename(prepared.get("title"), video, order, reserved)
+            filename = track["filename"] if track else track_filename(prepared.get("title"), video, order, reserved)
             downloaded += 1
         changes[video] = (order, "OK", filename, json.dumps(prepared))
         staged[video] = path

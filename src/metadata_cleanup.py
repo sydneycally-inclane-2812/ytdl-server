@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -43,13 +44,13 @@ def analyze_replaygain(audio_file: Path) -> dict[str, str] | None:
 	}
 
 
-def ffprobe_tags(audio_file: Path) -> dict[str, str]:
+def _ffprobe(audio_file: Path, entries: str) -> dict:
 	cmd = [
 		"ffprobe",
 		"-v",
 		"error",
 		"-show_entries",
-		"format_tags",
+		entries,
 		"-of",
 		"json",
 		str(audio_file),
@@ -58,11 +59,32 @@ def ffprobe_tags(audio_file: Path) -> dict[str, str]:
 	if result.returncode != 0:
 		raise RuntimeError(result.stderr.strip() or f"ffprobe failed with exit code {result.returncode}")
 
-	payload = json.loads(result.stdout or "{}")
+	return json.loads(result.stdout or "{}")
+
+
+def _format_tags(payload: dict) -> dict[str, str]:
 	tags = payload.get("format", {}).get("tags", {})
 	if not isinstance(tags, dict):
 		return {}
 	return {str(key).lower(): str(value) for key, value in tags.items()}
+
+
+def ffprobe_tags(audio_file: Path) -> dict[str, str]:
+	return _format_tags(_ffprobe(audio_file, "format_tags"))
+
+
+def probe_mp3(audio_file: Path) -> tuple[dict[str, str], float | None]:
+	payload = _ffprobe(audio_file, "stream=codec_type,codec_name,duration:format_tags")
+	for stream in payload.get("streams", ()):
+		if stream.get("codec_type") != "audio" or stream.get("codec_name") != "mp3":
+			continue
+		try:
+			duration = float(stream.get("duration", "nan"))
+		except (TypeError, ValueError):
+			continue
+		if math.isfinite(duration) and duration > 0:
+			return _format_tags(payload), duration
+	return _format_tags(payload), None
 
 
 def _normalize(value: str | None) -> str:
