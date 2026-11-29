@@ -37,11 +37,11 @@ def _build_audio_filter_chain(trim_silence_seconds) -> str | None:
 		trim_value = f"{trim_seconds:g}"
 		filters.append(
 			"silenceremove=start_periods=1:start_duration="
-			f"{trim_value}:start_threshold=-50dB:detection=peak"
+			f"{trim_value}:start_threshold=-70dB:detection=peak"
 		)
 		filters.append(
 			"areverse,silenceremove=start_periods=1:start_duration="
-			f"{trim_value}:start_threshold=-50dB:detection=peak,areverse"
+			f"{trim_value}:start_threshold=-70dB:detection=peak,areverse"
 		)
 
 	if not filters:
